@@ -1,12 +1,13 @@
 
-
-
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <math.h>
 #include <stdint.h>
 #include <float.h>
+#include <sys/stat.h>
+#include <errno.h>
+
 #include "gdal.h"
 #include "cpl_conv.h"
 
@@ -15,6 +16,7 @@
 #define EXPECTED_WIDTH 512
 #define EXPECTED_HEIGHT 512
 #define GEO_TOLERANCE 1e-8
+#define OTSU_BINS 256
 
 enum
 {
@@ -155,24 +157,24 @@ double lineCorners[4] =
 
 for (int i = 0; i < 4; i++)
 {
-double referenceX;
-double referenceY;
-double currentX;
-double currentY;
+double referenceX, referenceY;
+double currentX, currentY;
 
 calculateCorner(
 referenceTransform,
 pixelCorners[i],
 lineCorners[i],
 &referenceX,
-&referenceY);
+&referenceY
+);
 
 calculateCorner(
 currentTransform,
 pixelCorners[i],
 lineCorners[i],
 &currentX,
-&currentY);
+&currentY
+);
 
 if (!closeEnough(referenceX, currentX) ||
 !closeEnough(referenceY, currentY))
@@ -309,7 +311,8 @@ width,
 height,
 GDT_Float32,
 0,
-0);
+0
+);
 
 if (result != CE_None)
 {
@@ -411,6 +414,145 @@ return 0;
 
 return 1;
 }
+
+int calculateOtsuThreshold(
+float *ndwiData[],
+unsigned char *ndwiValid[],
+int dateCount,
+size_t totalPixels,
+double *threshold)
+{
+unsigned long long histogram[OTSU_BINS] = {0};
+
+unsigned long long totalValid = 0;
+int occupiedBins = 0;
+
+for (int d = 0; d < dateCount; d++)
+{
+for (size_t i = 0; i < totalPixels; i++)
+{
+if (!ndwiValid[d][i] ||
+!isfinite(ndwiData[d][i]))
+continue;
+
+double value = ndwiData[d][i];
+
+if (value < -1.0)
+value = -1.0;
+
+if (value > 1.0)
+value = 1.0;
+
+int bin =
+(int)((value + 1.0) * OTSU_BINS / 2.0);
+
+if (bin >= OTSU_BINS)
+bin = OTSU_BINS - 1;
+
+histogram[bin]++;
+totalValid++;
+}
+}
+
+if (totalValid == 0)
+{
+fprintf(stderr,
+"ERROR: No valid NDWI values for Otsu.\n");
+
+return 0;
+}
+
+for (int i = 0; i < OTSU_BINS; i++)
+{
+if (histogram[i] > 0)
+occupiedBins++;
+}
+
+if (occupiedBins < 2)
+{
+fprintf(stderr,
+"ERROR: Insufficient NDWI variation for Otsu.\n");
+
+return 0;
+}
+
+double totalSum = 0.0;
+
+for (int i = 0; i < OTSU_BINS; i++)
+{
+totalSum += (double)i * histogram[i];
+}
+
+unsigned long long backgroundWeight = 0;
+double backgroundSum = 0.0;
+
+double maximumVariance = -1.0;
+int bestThreshold = 0;
+
+for (int t = 0; t < OTSU_BINS - 1; t++)
+{
+backgroundWeight += histogram[t];
+
+backgroundSum +=
+(double)t * histogram[t];
+
+if (backgroundWeight == 0)
+continue;
+
+unsigned long long foregroundWeight =
+totalValid - backgroundWeight;
+
+if (foregroundWeight == 0)
+break;
+
+double backgroundMean =
+backgroundSum / backgroundWeight;
+
+double foregroundMean =
+(totalSum - backgroundSum) /
+foregroundWeight;
+
+double difference =
+backgroundMean - foregroundMean;
+
+double variance =
+(double)backgroundWeight *
+(double)foregroundWeight *
+difference * difference;
+
+if (variance > maximumVariance)
+{
+maximumVariance = variance;
+bestThreshold = t;
+}
+}
+
+*threshold =
+-1.0 +
+((double)(bestThreshold + 1) *
+2.0 / OTSU_BINS);
+
+printf("\nOtsu Histogram Information:\n");
+printf("Histogram bins: %d\n", OTSU_BINS);
+printf("Total valid NDWI values: %llu\n", totalValid);
+
+return 1;
+}
+
+int createOutputDirectory(void)
+{
+if (mkdir("outputs", 0777) == 0)
+return 1;
+
+if (errno == EEXIST)
+return 1;
+
+fprintf(stderr,
+"ERROR: Cannot create outputs directory.\n");
+
+return 0;
+}
+
 int createWaterMap(
 GDALDatasetH referenceDataset,
 const float *ndwiData,
@@ -421,18 +563,25 @@ int height,
 const char *outputPath,
 double threshold)
 {
-GDALDriverH driver = GDALGetDriverByName("GTiff");
+GDALDriverH driver =
+GDALGetDriverByName("GTiff");
 
-if (driver == NULL) {
-fprintf(stderr, "ERROR: GeoTIFF driver unavailable.\n");
+if (driver == NULL)
+{
+fprintf(stderr,
+"ERROR: GeoTIFF driver unavailable.\n");
+
 return 0;
 }
 
 unsigned char *waterMap =
 malloc(totalPixels * sizeof(unsigned char));
 
-if (waterMap == NULL) {
-fprintf(stderr, "ERROR: Water-map allocation failed.\n");
+if (waterMap == NULL)
+{
+fprintf(stderr,
+"ERROR: Water-map allocation failed.\n");
+
 return 0;
 }
 
@@ -440,14 +589,21 @@ size_t waterCount = 0;
 size_t nonWaterCount = 0;
 size_t invalidCount = 0;
 
-for (size_t i = 0; i < totalPixels; i++) {
-if (!ndwiValid[i] || !isfinite(ndwiData[i])) {
+for (size_t i = 0; i < totalPixels; i++)
+{
+if (!ndwiValid[i] ||
+!isfinite(ndwiData[i]))
+{
 waterMap[i] = 255;
 invalidCount++;
-} else if (ndwiData[i] > threshold) {
+}
+else if (ndwiData[i] > threshold)
+{
 waterMap[i] = 1;
 waterCount++;
-} else {
+}
+else
+{
 waterMap[i] = 0;
 nonWaterCount++;
 }
@@ -463,32 +619,49 @@ GDT_Byte,
 NULL
 );
 
-if (outputDataset == NULL) {
+if (outputDataset == NULL)
+{
 fprintf(stderr,
 "ERROR: Cannot create water-map output: %s\n",
 outputPath);
+
 free(waterMap);
 return 0;
 }
 
 double transform[6];
 
-if (GDALGetGeoTransform(referenceDataset, transform) != CE_None ||
-GDALSetGeoTransform(outputDataset, transform) != CE_None) {
-fprintf(stderr, "ERROR: Cannot preserve geotransform.\n");
+if (GDALGetGeoTransform(
+referenceDataset,
+transform) != CE_None ||
+GDALSetGeoTransform(
+outputDataset,
+transform) != CE_None)
+{
+fprintf(stderr,
+"ERROR: Cannot preserve geotransform.\n");
+
 GDALClose(outputDataset);
 free(waterMap);
+
 return 0;
 }
 
 const char *projection =
 GDALGetProjectionRef(referenceDataset);
 
-if (projection == NULL || projection[0] == '\0' ||
-GDALSetProjection(outputDataset, projection) != CE_None) {
-fprintf(stderr, "ERROR: Cannot preserve CRS.\n");
+if (projection == NULL ||
+projection[0] == '\0' ||
+GDALSetProjection(
+outputDataset,
+projection) != CE_None)
+{
+fprintf(stderr,
+"ERROR: Cannot preserve CRS.\n");
+
 GDALClose(outputDataset);
 free(waterMap);
+
 return 0;
 }
 
@@ -511,19 +684,23 @@ GDT_Byte,
 GDALClose(outputDataset);
 free(waterMap);
 
-if (result != CE_None) {
-fprintf(stderr, "ERROR: Failed to write water-map pixels.\n");
+if (result != CE_None)
+{
+fprintf(stderr,
+"ERROR: Failed to write water-map pixels.\n");
+
 return 0;
 }
 
 printf("\nWater map created: %s\n", outputPath);
-printf("NDWI threshold: %.2f\n", threshold);
+printf("NDWI threshold: %.6f\n", threshold);
 printf("Water pixels: %zu\n", waterCount);
 printf("Non-water pixels: %zu\n", nonWaterCount);
 printf("Invalid pixels: %zu\n", invalidCount);
 
 return 1;
 }
+
 int main(void)
 {
 GDALAllRegister();
@@ -550,6 +727,7 @@ size_t totalPixels = 0;
 size_t totalStoredValues = 0;
 
 double referenceTransform[6] = {0};
+double otsuThreshold = 0.0;
 
 int status = EXIT_FAILURE;
 int validationPassed = 0;
@@ -627,7 +805,6 @@ goto cleanup;
 }
 }
 }
-validationPassed = 1;
 
 printf("\n====================================\n");
 printf("INPUT VALIDATION SUCCESSFUL!\n");
@@ -640,7 +817,8 @@ printf("Georeferencing information validated.\n");
 printf("Grid alignment validation passed.\n");
 printf("Coordinate Reference System validation passed.\n");
 
-printf("\nAll input images are valid for comparison.\n\n");
+printf("\nAll input images are valid for comparison.\n");
+
 if ((size_t)width > SIZE_MAX / (size_t)height)
 {
 fprintf(stderr,
@@ -704,13 +882,12 @@ totalStoredValues += totalPixels;
 }
 }
 
-validationPassed = 1;
-
 printf("\nVALID FOR COMPARISON\n");
 printf("All 8 files opened successfully.\n");
 printf("Image dimensions: %d x %d\n", width, height);
 printf("CRS and geotransform checks passed.\n");
 printf("All raster pixel data were read successfully.\n");
+
 printf("Total band pixel values stored: %zu\n\n",
 totalStoredValues);
 
@@ -831,10 +1008,9 @@ printf("NDVI valid pixels: %zu\n", validNDVI);
 printf("NDVI invalid pixels: %zu\n\n", invalidNDVI);
 }
 
-{
-size_t sample = 0;
-
 printf("Sample pixel at row 0, column 0:\n\n");
+
+size_t sample = 0;
 
 for (int d = 0; d < DATE_COUNT; d++)
 {
@@ -866,7 +1042,25 @@ printf("NDVI = INVALID\n");
 
 printf("\n");
 }
+
+printf("\nApplying Otsu's Thresholding...\n");
+
+if (!calculateOtsuThreshold(
+ndwiData,
+ndwiValid,
+DATE_COUNT,
+totalPixels,
+&otsuThreshold))
+{
+goto cleanup;
 }
+
+printf("Otsu threshold calculated: %.6f\n",
+otsuThreshold);
+
+if (!createOutputDirectory())
+goto cleanup;
+
 if (!createWaterMap(
 datasets[0][GREEN],
 ndwiData[0],
@@ -875,9 +1069,11 @@ totalPixels,
 width,
 height,
 "outputs/2019-01-09_water_map.tif",
-0.0))
+otsuThreshold))
 {
-fprintf(stderr, "ERROR: Water-map generation failed.\n");
+fprintf(stderr,
+"ERROR: Pre-flood water-map generation failed.\n");
+
 goto cleanup;
 }
 
@@ -889,20 +1085,28 @@ totalPixels,
 width,
 height,
 "outputs/2019-01-14_water_map.tif",
-0.0))
+otsuThreshold))
 {
-fprintf(stderr, "ERROR: Jan 14 water-map generation failed.\n");
+fprintf(stderr,
+"ERROR: Post-flood water-map generation failed.\n");
+
 goto cleanup;
 }
-printf("SUCCESS: Preprocessing and index calculation completed.\n");
-printf("Validity masks are ready for future water-map generation.\n");
+
+printf("\n====================================\n");
+printf("PROCESSING COMPLETED SUCCESSFULLY!\n");
+printf("====================================\n");
+
+printf("Otsu threshold: %.6f\n", otsuThreshold);
+printf("Pre-flood water map created.\n");
+printf("Post-flood water map created.\n");
 
 status = EXIT_SUCCESS;
 
 cleanup:
 
-if (!validationPassed)
-fprintf(stderr, "\nINVALID FOR COMPARISON\n");
+if (status != EXIT_SUCCESS)
+fprintf(stderr, "\nPROCESSING FAILED.\n");
 
 for (int d = 0; d < DATE_COUNT; d++)
 {
