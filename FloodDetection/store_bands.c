@@ -18,6 +18,10 @@
 #define GEO_TOLERANCE 1e-8
 #define OTSU_BINS 256
 
+#define KMEANS_K 2
+#define KMEANS_MAX_ITER 100
+#define KMEANS_TOLERANCE 1e-8
+
 enum
 {
 BLUE,
@@ -56,6 +60,8 @@ const char *filePaths[DATE_COUNT][BAND_COUNT] =
 }
 };
 
+/* INPUT VALIDATION */
+
 int closeEnough(double a, double b)
 {
 if (!isfinite(a) || !isfinite(b))
@@ -68,22 +74,16 @@ int sameProjection(
 GDALDatasetH reference,
 GDALDatasetH current)
 {
-const char *referenceProjection =
-GDALGetProjectionRef(reference);
+const char *p1 = GDALGetProjectionRef(reference);
+const char *p2 = GDALGetProjectionRef(current);
 
-const char *currentProjection =
-GDALGetProjectionRef(current);
-
-if (referenceProjection == NULL ||
-currentProjection == NULL)
+if (p1 == NULL || p2 == NULL)
 return 0;
 
-if (referenceProjection[0] == '\0' ||
-currentProjection[0] == '\0')
+if (p1[0] == '\0' || p2[0] == '\0')
 return 0;
 
-return strcmp(referenceProjection,
-currentProjection) == 0;
+return strcmp(p1, p2) == 0;
 }
 
 int readTransform(
@@ -157,27 +157,26 @@ double lineCorners[4] =
 
 for (int i = 0; i < 4; i++)
 {
-double referenceX, referenceY;
-double currentX, currentY;
+double x1, y1, x2, y2;
 
 calculateCorner(
 referenceTransform,
 pixelCorners[i],
 lineCorners[i],
-&referenceX,
-&referenceY
+&x1,
+&y1
 );
 
 calculateCorner(
 currentTransform,
 pixelCorners[i],
 lineCorners[i],
-&currentX,
-&currentY
+&x2,
+&y2
 );
 
-if (!closeEnough(referenceX, currentX) ||
-!closeEnough(referenceY, currentY))
+if (!closeEnough(x1, x2) ||
+!closeEnough(y1, y2))
 return 0;
 }
 
@@ -253,9 +252,7 @@ path);
 return 0;
 }
 
-if (!sameTransform(
-referenceTransform,
-currentTransform))
+if (!sameTransform(referenceTransform, currentTransform))
 {
 fprintf(stderr,
 "INVALID: Geotransform mismatch: %s\n",
@@ -280,6 +277,8 @@ return 0;
 return 1;
 }
 
+/* RASTER READING */
+
 int readBandPixels(
 GDALDatasetH dataset,
 float *buffer,
@@ -302,16 +301,12 @@ return 0;
 CPLErr result = GDALRasterIO(
 rasterBand,
 GF_Read,
-0,
-0,
-width,
-height,
+0, 0,
+width, height,
 buffer,
-width,
-height,
+width, height,
 GDT_Float32,
-0,
-0
+0, 0
 );
 
 if (result != CE_None)
@@ -388,6 +383,8 @@ return 0;
 return 1;
 }
 
+/* NDWI AND NDVI */
+
 int calculateIndex(
 float first,
 float second,
@@ -414,6 +411,8 @@ return 0;
 
 return 1;
 }
+
+/* OTSU'S THRESHOLDING */
 
 int calculateOtsuThreshold(
 float *ndwiData[],
@@ -479,9 +478,7 @@ return 0;
 double totalSum = 0.0;
 
 for (int i = 0; i < OTSU_BINS; i++)
-{
 totalSum += (double)i * histogram[i];
-}
 
 unsigned long long backgroundWeight = 0;
 double backgroundSum = 0.0;
@@ -492,9 +489,7 @@ int bestThreshold = 0;
 for (int t = 0; t < OTSU_BINS - 1; t++)
 {
 backgroundWeight += histogram[t];
-
-backgroundSum +=
-(double)t * histogram[t];
+backgroundSum += (double)t * histogram[t];
 
 if (backgroundWeight == 0)
 continue;
@@ -509,8 +504,7 @@ double backgroundMean =
 backgroundSum / backgroundWeight;
 
 double foregroundMean =
-(totalSum - backgroundSum) /
-foregroundWeight;
+(totalSum - backgroundSum) / foregroundWeight;
 
 double difference =
 backgroundMean - foregroundMean;
@@ -529,8 +523,7 @@ bestThreshold = t;
 
 *threshold =
 -1.0 +
-((double)(bestThreshold + 1) *
-2.0 / OTSU_BINS);
+((double)(bestThreshold + 1) * 2.0 / OTSU_BINS);
 
 printf("\nOtsu Histogram Information:\n");
 printf("Histogram bins: %d\n", OTSU_BINS);
@@ -538,6 +531,281 @@ printf("Total valid NDWI values: %llu\n", totalValid);
 
 return 1;
 }
+
+/* K-MEANS CLUSTERING */
+
+double kmeansDistance(
+double ndwi,
+double ndvi,
+const double centroid[2])
+{
+double differenceNDWI = ndwi - centroid[0];
+double differenceNDVI = ndvi - centroid[1];
+
+return sqrt(
+differenceNDWI * differenceNDWI +
+differenceNDVI * differenceNDVI
+);
+}
+
+int calculateKMeans(
+float *ndwiData[],
+float *ndviData[],
+unsigned char *ndwiValid[],
+unsigned char *ndviValid[],
+unsigned char *clusterLabels[],
+int dateCount,
+size_t totalPixels,
+double centroids[KMEANS_K][2],
+int *waterCluster)
+{
+size_t validCount = 0;
+size_t finalClusterCount[KMEANS_K] = {0};
+
+for (int d = 0; d < dateCount; d++)
+{
+for (size_t i = 0; i < totalPixels; i++)
+{
+if (ndwiValid[d][i] &&
+ndviValid[d][i] &&
+isfinite(ndwiData[d][i]) &&
+isfinite(ndviData[d][i]))
+{
+validCount++;
+}
+
+clusterLabels[d][i] = 255;
+}
+}
+
+if (validCount < KMEANS_K)
+{
+fprintf(stderr,
+"ERROR: Not enough valid pixels for K-Means.\n");
+
+return 0;
+}
+
+int firstFound = 0;
+
+for (int d = 0; d < dateCount && !firstFound; d++)
+{
+for (size_t i = 0; i < totalPixels; i++)
+{
+if (ndwiValid[d][i] &&
+ndviValid[d][i] &&
+isfinite(ndwiData[d][i]) &&
+isfinite(ndviData[d][i]))
+{
+centroids[0][0] = ndwiData[d][i];
+centroids[0][1] = ndviData[d][i];
+
+firstFound = 1;
+break;
+}
+}
+}
+
+double maximumDistance = -1.0;
+
+for (int d = 0; d < dateCount; d++)
+{
+for (size_t i = 0; i < totalPixels; i++)
+{
+if (!ndwiValid[d][i] ||
+!ndviValid[d][i] ||
+!isfinite(ndwiData[d][i]) ||
+!isfinite(ndviData[d][i]))
+continue;
+
+double distance = kmeansDistance(
+ndwiData[d][i],
+ndviData[d][i],
+centroids[0]
+);
+
+if (distance > maximumDistance)
+{
+maximumDistance = distance;
+
+centroids[1][0] = ndwiData[d][i];
+centroids[1][1] = ndviData[d][i];
+}
+}
+}
+
+printf("\nK-Means Initialization:\n");
+
+printf("Initial Centroid 1: NDWI=%.6f, NDVI=%.6f\n",
+centroids[0][0], centroids[0][1]);
+
+printf("Initial Centroid 2: NDWI=%.6f, NDVI=%.6f\n",
+centroids[1][0], centroids[1][1]);
+
+int completedIterations = 0;
+
+for (int iter = 0; iter < KMEANS_MAX_ITER; iter++)
+{
+int changed = 0;
+
+double oldCentroids[KMEANS_K][2];
+
+for (int c = 0; c < KMEANS_K; c++)
+{
+oldCentroids[c][0] = centroids[c][0];
+oldCentroids[c][1] = centroids[c][1];
+}
+
+/* Assign pixels to nearest centroid. */
+
+for (int d = 0; d < dateCount; d++)
+{
+for (size_t i = 0; i < totalPixels; i++)
+{
+if (!ndwiValid[d][i] ||
+!ndviValid[d][i] ||
+!isfinite(ndwiData[d][i]) ||
+!isfinite(ndviData[d][i]))
+{
+clusterLabels[d][i] = 255;
+continue;
+}
+
+double distance0 = kmeansDistance(
+ndwiData[d][i],
+ndviData[d][i],
+centroids[0]
+);
+
+double distance1 = kmeansDistance(
+ndwiData[d][i],
+ndviData[d][i],
+centroids[1]
+);
+
+unsigned char newCluster =
+(distance0 <= distance1) ? 0 : 1;
+
+if (clusterLabels[d][i] != newCluster)
+changed = 1;
+
+clusterLabels[d][i] = newCluster;
+}
+}
+
+/* Calculate new centroid values. */
+
+double sumNDWI[KMEANS_K] = {0.0};
+double sumNDVI[KMEANS_K] = {0.0};
+size_t clusterCount[KMEANS_K] = {0};
+
+for (int d = 0; d < dateCount; d++)
+{
+for (size_t i = 0; i < totalPixels; i++)
+{
+unsigned char c = clusterLabels[d][i];
+
+if (c >= KMEANS_K)
+continue;
+
+sumNDWI[c] += ndwiData[d][i];
+sumNDVI[c] += ndviData[d][i];
+
+clusterCount[c]++;
+}
+}
+
+double maximumShift = 0.0;
+
+for (int c = 0; c < KMEANS_K; c++)
+{
+if (clusterCount[c] > 0)
+{
+centroids[c][0] =
+sumNDWI[c] / clusterCount[c];
+
+centroids[c][1] =
+sumNDVI[c] / clusterCount[c];
+}
+
+double shift = kmeansDistance(
+centroids[c][0],
+centroids[c][1],
+oldCentroids[c]
+);
+
+if (shift > maximumShift)
+maximumShift = shift;
+}
+
+completedIterations = iter + 1;
+
+if (!changed && maximumShift <= KMEANS_TOLERANCE)
+break;
+}
+
+/* Final assignment using updated centroids. */
+
+for (int d = 0; d < dateCount; d++)
+{
+for (size_t i = 0; i < totalPixels; i++)
+{
+if (!ndwiValid[d][i] ||
+!ndviValid[d][i] ||
+!isfinite(ndwiData[d][i]) ||
+!isfinite(ndviData[d][i]))
+{
+clusterLabels[d][i] = 255;
+continue;
+}
+
+double distance0 = kmeansDistance(
+ndwiData[d][i],
+ndviData[d][i],
+centroids[0]
+);
+
+double distance1 = kmeansDistance(
+ndwiData[d][i],
+ndviData[d][i],
+centroids[1]
+);
+
+clusterLabels[d][i] =
+(distance0 <= distance1) ? 0 : 1;
+
+finalClusterCount[clusterLabels[d][i]]++;
+}
+}
+
+/* Identify the water-like cluster. */
+
+*waterCluster =
+(centroids[0][0] >= centroids[1][0]) ? 0 : 1;
+
+printf("\nK-Means Results:\n");
+printf("Number of clusters: %d\n", KMEANS_K);
+printf("Maximum iterations: %d\n", KMEANS_MAX_ITER);
+printf("Completed iterations: %d\n", completedIterations);
+
+for (int c = 0; c < KMEANS_K; c++)
+{
+printf("\nCluster %d:\n", c + 1);
+
+printf("Centroid NDWI: %.6f\n", centroids[c][0]);
+printf("Centroid NDVI: %.6f\n", centroids[c][1]);
+
+printf("Pixel count: %zu\n",
+finalClusterCount[c]);
+}
+
+printf("\nWater-like cluster: Cluster %d\n",
+*waterCluster + 1);
+
+return 1;
+}
+
+/* OUTPUT DIRECTORY */
 
 int createOutputDirectory(void)
 {
@@ -553,6 +821,8 @@ fprintf(stderr,
 return 0;
 }
 
+/* OTSU WATER MAP */
+
 int createWaterMap(
 GDALDatasetH referenceDataset,
 const float *ndwiData,
@@ -563,8 +833,7 @@ int height,
 const char *outputPath,
 double threshold)
 {
-GDALDriverH driver =
-GDALGetDriverByName("GTiff");
+GDALDriverH driver = GDALGetDriverByName("GTiff");
 
 if (driver == NULL)
 {
@@ -591,8 +860,7 @@ size_t invalidCount = 0;
 
 for (size_t i = 0; i < totalPixels; i++)
 {
-if (!ndwiValid[i] ||
-!isfinite(ndwiData[i]))
+if (!ndwiValid[i] || !isfinite(ndwiData[i]))
 {
 waterMap[i] = 255;
 invalidCount++;
@@ -692,7 +960,7 @@ fprintf(stderr,
 return 0;
 }
 
-printf("\nWater map created: %s\n", outputPath);
+printf("\nOtsu water map created: %s\n", outputPath);
 printf("NDWI threshold: %.6f\n", threshold);
 printf("Water pixels: %zu\n", waterCount);
 printf("Non-water pixels: %zu\n", nonWaterCount);
@@ -700,6 +968,318 @@ printf("Invalid pixels: %zu\n", invalidCount);
 
 return 1;
 }
+
+/* K-MEANS MAP */
+
+int createKMeansMap(
+GDALDatasetH referenceDataset,
+const unsigned char *clusterLabels,
+size_t totalPixels,
+int width,
+int height,
+const char *outputPath,
+int waterCluster)
+{
+GDALDriverH driver = GDALGetDriverByName("GTiff");
+
+if (driver == NULL)
+{
+fprintf(stderr,
+"ERROR: GeoTIFF driver unavailable.\n");
+
+return 0;
+}
+
+unsigned char *waterMap =
+malloc(totalPixels * sizeof(unsigned char));
+
+if (waterMap == NULL)
+{
+fprintf(stderr,
+"ERROR: K-Means map allocation failed.\n");
+
+return 0;
+}
+
+size_t waterCount = 0;
+size_t nonWaterCount = 0;
+size_t invalidCount = 0;
+
+for (size_t i = 0; i < totalPixels; i++)
+{
+if (clusterLabels[i] == 255)
+{
+waterMap[i] = 255;
+invalidCount++;
+}
+else if (clusterLabels[i] == waterCluster)
+{
+waterMap[i] = 1;
+waterCount++;
+}
+else
+{
+waterMap[i] = 0;
+nonWaterCount++;
+}
+}
+
+GDALDatasetH outputDataset = GDALCreate(
+driver,
+outputPath,
+width,
+height,
+1,
+GDT_Byte,
+NULL
+);
+
+if (outputDataset == NULL)
+{
+fprintf(stderr,
+"ERROR: Cannot create K-Means output: %s\n",
+outputPath);
+
+free(waterMap);
+return 0;
+}
+
+double transform[6];
+
+if (GDALGetGeoTransform(
+referenceDataset,
+transform) != CE_None ||
+GDALSetGeoTransform(
+outputDataset,
+transform) != CE_None)
+{
+fprintf(stderr,
+"ERROR: Cannot preserve K-Means geotransform.\n");
+
+GDALClose(outputDataset);
+free(waterMap);
+
+return 0;
+}
+
+const char *projection =
+GDALGetProjectionRef(referenceDataset);
+
+if (projection == NULL ||
+projection[0] == '\0' ||
+GDALSetProjection(
+outputDataset,
+projection) != CE_None)
+{
+fprintf(stderr,
+"ERROR: Cannot preserve K-Means CRS.\n");
+
+GDALClose(outputDataset);
+free(waterMap);
+
+return 0;
+}
+
+GDALRasterBandH outputBand =
+GDALGetRasterBand(outputDataset, 1);
+
+GDALSetRasterNoDataValue(outputBand, 255);
+
+CPLErr result = GDALRasterIO(
+outputBand,
+GF_Write,
+0, 0,
+width, height,
+waterMap,
+width, height,
+GDT_Byte,
+0, 0
+);
+
+GDALClose(outputDataset);
+free(waterMap);
+
+if (result != CE_None)
+{
+fprintf(stderr,
+"ERROR: Failed to write K-Means map.\n");
+
+return 0;
+}
+
+printf("\nK-Means map created: %s\n", outputPath);
+printf("Water-like pixels: %zu\n", waterCount);
+printf("Other pixels: %zu\n", nonWaterCount);
+printf("Invalid pixels: %zu\n", invalidCount);
+
+return 1;
+}
+
+
+/* MORPHOLOGICAL OPERATIONS ON BINARY WATER MAPS
+   Pixel values: 1 = water, 0 = non-water, 255 = NoData.
+   A 3x3 structuring element is used.
+*/
+
+void morphologicalPass(
+    const unsigned char *input,
+    unsigned char *output,
+    int width,
+    int height,
+    int erosion)
+{
+    for (int y = 0; y < height; y++)
+    {
+        for (int x = 0; x < width; x++)
+        {
+            size_t index = (size_t)y * width + x;
+
+            /* Never modify NoData pixels. */
+            if (input[index] == 255)
+            {
+                output[index] = 255;
+                continue;
+            }
+
+            int foundValid = 0;
+            int result = erosion ? 1 : 0;
+
+            for (int dy = -1; dy <= 1; dy++)
+            {
+                for (int dx = -1; dx <= 1; dx++)
+                {
+                    int nx = x + dx;
+                    int ny = y + dy;
+
+                    if (nx < 0 || nx >= width || ny < 0 || ny >= height)
+                        continue;
+
+                    unsigned char neighbor =
+                        input[(size_t)ny * width + nx];
+
+                    /* Ignore NoData neighbors; they are not water. */
+                    if (neighbor == 255)
+                        continue;
+
+                    foundValid = 1;
+
+                    if (erosion && neighbor == 0)
+                        result = 0;
+
+                    if (!erosion && neighbor == 1)
+                        result = 1;
+                }
+            }
+
+            output[index] = foundValid ? (unsigned char)result : input[index];
+        }
+    }
+}
+
+int createMorphologicalMap(
+    const char *inputPath,
+    const char *outputPath,
+    size_t totalPixels,
+    int width,
+    int height)
+{
+    GDALDatasetH inputDataset = GDALOpen(inputPath, GA_ReadOnly);
+
+    if (inputDataset == NULL)
+    {
+        fprintf(stderr, "ERROR: Cannot open water map for morphology: %s\n", inputPath);
+        return 0;
+    }
+
+    unsigned char *original = malloc(totalPixels);
+    unsigned char *stage1 = malloc(totalPixels);
+    unsigned char *stage2 = malloc(totalPixels);
+    unsigned char *stage3 = malloc(totalPixels);
+    unsigned char *finalMap = malloc(totalPixels);
+
+    if (original == NULL || stage1 == NULL || stage2 == NULL ||
+        stage3 == NULL || finalMap == NULL)
+    {
+        fprintf(stderr, "ERROR: Morphological-operation memory allocation failed.\n");
+        free(original); free(stage1); free(stage2); free(stage3); free(finalMap);
+        GDALClose(inputDataset);
+        return 0;
+    }
+
+    GDALRasterBandH inputBand = GDALGetRasterBand(inputDataset, 1);
+    if (inputBand == NULL ||
+        GDALRasterIO(inputBand, GF_Read, 0, 0, width, height,
+                     original, width, height, GDT_Byte, 0, 0) != CE_None)
+    {
+        fprintf(stderr, "ERROR: Cannot read water-map pixels for morphology.\n");
+        free(original); free(stage1); free(stage2); free(stage3); free(finalMap);
+        GDALClose(inputDataset);
+        return 0;
+    }
+
+    /* Opening = erosion followed by dilation (removes small isolated noise). */
+    morphologicalPass(original, stage1, width, height, 1);
+    morphologicalPass(stage1, stage2, width, height, 0);
+
+    /* Closing = dilation followed by erosion (fills small gaps). */
+    morphologicalPass(stage2, stage3, width, height, 0);
+    morphologicalPass(stage3, finalMap, width, height, 1);
+
+    GDALDriverH driver = GDALGetDriverByName("GTiff");
+    GDALDatasetH outputDataset = NULL;
+
+    if (driver != NULL)
+    {
+        outputDataset = GDALCreate(driver, outputPath, width, height,
+                                   1, GDT_Byte, NULL);
+    }
+
+    if (outputDataset == NULL)
+    {
+        fprintf(stderr, "ERROR: Cannot create morphological output: %s\n", outputPath);
+        free(original); free(stage1); free(stage2); free(stage3); free(finalMap);
+        GDALClose(inputDataset);
+        return 0;
+    }
+
+    double transform[6];
+    const char *projection = GDALGetProjectionRef(inputDataset);
+
+    if (GDALGetGeoTransform(inputDataset, transform) != CE_None ||
+        GDALSetGeoTransform(outputDataset, transform) != CE_None ||
+        projection == NULL || projection[0] == '\0' ||
+        GDALSetProjection(outputDataset, projection) != CE_None)
+    {
+        fprintf(stderr, "ERROR: Cannot preserve georeferencing for morphological map.\n");
+        GDALClose(outputDataset);
+        GDALClose(inputDataset);
+        free(original); free(stage1); free(stage2); free(stage3); free(finalMap);
+        return 0;
+    }
+
+    GDALRasterBandH outputBand = GDALGetRasterBand(outputDataset, 1);
+    GDALSetRasterNoDataValue(outputBand, 255);
+
+    CPLErr writeResult = GDALRasterIO(
+        outputBand, GF_Write, 0, 0, width, height,
+        finalMap, width, height, GDT_Byte, 0, 0);
+
+    GDALClose(outputDataset);
+    GDALClose(inputDataset);
+    free(original); free(stage1); free(stage2); free(stage3); free(finalMap);
+
+    if (writeResult != CE_None)
+    {
+        fprintf(stderr, "ERROR: Failed to write morphological map: %s\n", outputPath);
+        return 0;
+    }
+
+    printf("Morphological map created: %s\n", outputPath);
+    printf("Operations applied: Opening (erosion + dilation), then Closing (dilation + erosion).\n");
+    return 1;
+}
+
+/* MAIN FUNCTION */
 
 int main(void)
 {
@@ -720,6 +1300,11 @@ float *ndviData[DATE_COUNT] = {NULL};
 unsigned char *ndwiValid[DATE_COUNT] = {NULL};
 unsigned char *ndviValid[DATE_COUNT] = {NULL};
 
+unsigned char *kmeansLabels[DATE_COUNT] = {NULL};
+
+double centroids[KMEANS_K][2] = {{0}};
+int waterCluster = 0;
+
 int width = 0;
 int height = 0;
 
@@ -730,9 +1315,10 @@ double referenceTransform[6] = {0};
 double otsuThreshold = 0.0;
 
 int status = EXIT_FAILURE;
-int validationPassed = 0;
 
 printf("Starting input validation...\n\n");
+
+/* Open all TIFF files. */
 
 for (int d = 0; d < DATE_COUNT; d++)
 {
@@ -740,8 +1326,7 @@ for (int b = 0; b < BAND_COUNT; b++)
 {
 const char *path = filePaths[d][b];
 
-datasets[d][b] =
-GDALOpen(path, GA_ReadOnly);
+datasets[d][b] = GDALOpen(path, GA_ReadOnly);
 
 if (datasets[d][b] == NULL)
 {
@@ -763,13 +1348,10 @@ goto cleanup;
 width = GDALGetRasterXSize(datasets[0][0]);
 height = GDALGetRasterYSize(datasets[0][0]);
 
-if (!readTransform(
-datasets[0][0],
-referenceTransform))
+if (!readTransform(datasets[0][0], referenceTransform))
 {
 fprintf(stderr,
-"INVALID: Reference geotransform is missing "
-"or invalid.\n");
+"INVALID: Reference geotransform is missing or invalid.\n");
 
 goto cleanup;
 }
@@ -840,6 +1422,8 @@ goto cleanup;
 
 printf("\nReading raster metadata and pixel data...\n\n");
 
+/* Read bands and NoData information. */
+
 for (int d = 0; d < DATE_COUNT; d++)
 {
 for (int b = 0; b < BAND_COUNT; b++)
@@ -891,6 +1475,8 @@ printf("All raster pixel data were read successfully.\n");
 printf("Total band pixel values stored: %zu\n\n",
 totalStoredValues);
 
+/* Validate individual band pixels. */
+
 for (int d = 0; d < DATE_COUNT; d++)
 {
 size_t totalInvalidBandPixels = 0;
@@ -907,10 +1493,10 @@ for (size_t i = 0; i < totalPixels; i++)
 int valid = isValidSample(
 bandData[d][b][i],
 noDataValues[d][b],
-hasNoData[d][b]);
+hasNoData[d][b]
+);
 
-bandValid[d][b][i] =
-(unsigned char)valid;
+bandValid[d][b][i] = (unsigned char)valid;
 
 if (valid)
 validCount++;
@@ -930,27 +1516,26 @@ printf("Total invalid band-pixel entries: %zu\n\n",
 totalInvalidBandPixels);
 }
 
+/* Calculate NDWI and NDVI. */
+
 for (int d = 0; d < DATE_COUNT; d++)
 {
-ndwiData[d] =
-malloc(totalPixels * sizeof(float));
+ndwiData[d] = malloc(totalPixels * sizeof(float));
+ndviData[d] = malloc(totalPixels * sizeof(float));
 
-ndviData[d] =
-malloc(totalPixels * sizeof(float));
+ndwiValid[d] = calloc(totalPixels, sizeof(unsigned char));
+ndviValid[d] = calloc(totalPixels, sizeof(unsigned char));
 
-ndwiValid[d] =
-calloc(totalPixels, sizeof(unsigned char));
-
-ndviValid[d] =
-calloc(totalPixels, sizeof(unsigned char));
+kmeansLabels[d] = malloc(totalPixels * sizeof(unsigned char));
 
 if (ndwiData[d] == NULL ||
 ndviData[d] == NULL ||
 ndwiValid[d] == NULL ||
-ndviValid[d] == NULL)
+ndviValid[d] == NULL ||
+kmeansLabels[d] == NULL)
 {
 fprintf(stderr,
-"ERROR: NDWI/NDVI memory allocation failed.\n");
+"ERROR: NDWI/NDVI/K-Means memory allocation failed.\n");
 
 goto cleanup;
 }
@@ -1008,6 +1593,8 @@ printf("NDVI valid pixels: %zu\n", validNDVI);
 printf("NDVI invalid pixels: %zu\n\n", invalidNDVI);
 }
 
+/* Display sample pixel. */
+
 printf("Sample pixel at row 0, column 0:\n\n");
 
 size_t sample = 0;
@@ -1043,6 +1630,8 @@ printf("NDVI = INVALID\n");
 printf("\n");
 }
 
+/* Otsu thresholding. */
+
 printf("\nApplying Otsu's Thresholding...\n");
 
 if (!calculateOtsuThreshold(
@@ -1055,11 +1644,12 @@ totalPixels,
 goto cleanup;
 }
 
-printf("Otsu threshold calculated: %.6f\n",
-otsuThreshold);
+printf("Otsu threshold calculated: %.6f\n", otsuThreshold);
 
 if (!createOutputDirectory())
 goto cleanup;
+
+/* Generate Otsu maps. */
 
 if (!createWaterMap(
 datasets[0][GREEN],
@@ -1072,7 +1662,7 @@ height,
 otsuThreshold))
 {
 fprintf(stderr,
-"ERROR: Pre-flood water-map generation failed.\n");
+"ERROR: Pre-flood Otsu water-map generation failed.\n");
 
 goto cleanup;
 }
@@ -1088,9 +1678,105 @@ height,
 otsuThreshold))
 {
 fprintf(stderr,
-"ERROR: Post-flood water-map generation failed.\n");
+"ERROR: Post-flood Otsu water-map generation failed.\n");
 
 goto cleanup;
+}
+
+/* Apply morphology to both Otsu water maps. */
+
+printf("\nApplying morphological operations to Otsu water maps...\n");
+
+if (!createMorphologicalMap(
+        "outputs/2019-01-09_water_map.tif",
+        "outputs/2019-01-09_water_map_morphology.tif",
+        totalPixels, width, height))
+{
+    goto cleanup;
+}
+
+if (!createMorphologicalMap(
+        "outputs/2019-01-14_water_map.tif",
+        "outputs/2019-01-14_water_map_morphology.tif",
+        totalPixels, width, height))
+{
+    goto cleanup;
+}
+
+/* K-Means clustering. */
+
+printf("\n====================================\n");
+printf("APPLYING K-MEANS CLUSTERING\n");
+printf("====================================\n");
+
+printf("Features: NDWI and NDVI\n");
+printf("Number of clusters: %d\n", KMEANS_K);
+printf("Training data: Both dates combined\n");
+
+if (!calculateKMeans(
+ndwiData,
+ndviData,
+ndwiValid,
+ndviValid,
+kmeansLabels,
+DATE_COUNT,
+totalPixels,
+centroids,
+&waterCluster))
+{
+goto cleanup;
+}
+
+/* Generate K-Means maps. */
+
+if (!createKMeansMap(
+datasets[0][GREEN],
+kmeansLabels[0],
+totalPixels,
+width,
+height,
+"outputs/2019-01-09_kmeans_map.tif",
+waterCluster))
+{
+fprintf(stderr,
+"ERROR: Pre-flood K-Means map generation failed.\n");
+
+goto cleanup;
+}
+
+if (!createKMeansMap(
+datasets[1][GREEN],
+kmeansLabels[1],
+totalPixels,
+width,
+height,
+"outputs/2019-01-14_kmeans_map.tif",
+waterCluster))
+{
+fprintf(stderr,
+"ERROR: Post-flood K-Means map generation failed.\n");
+
+goto cleanup;
+}
+
+/* Apply morphology to both K-Means water maps. */
+
+printf("\nApplying morphological operations to K-Means water maps...\n");
+
+if (!createMorphologicalMap(
+        "outputs/2019-01-09_kmeans_map.tif",
+        "outputs/2019-01-09_kmeans_map_morphology.tif",
+        totalPixels, width, height))
+{
+    goto cleanup;
+}
+
+if (!createMorphologicalMap(
+        "outputs/2019-01-14_kmeans_map.tif",
+        "outputs/2019-01-14_kmeans_map_morphology.tif",
+        totalPixels, width, height))
+{
+    goto cleanup;
 }
 
 printf("\n====================================\n");
@@ -1098,8 +1784,11 @@ printf("PROCESSING COMPLETED SUCCESSFULLY!\n");
 printf("====================================\n");
 
 printf("Otsu threshold: %.6f\n", otsuThreshold);
-printf("Pre-flood water map created.\n");
-printf("Post-flood water map created.\n");
+printf("Otsu pre-flood map created.\n");
+printf("Otsu post-flood map created.\n");
+printf("K-Means pre-flood map created.\n");
+printf("K-Means post-flood map created.\n");
+printf("Morphological maps created for both dates and both methods.\n");
 
 status = EXIT_SUCCESS;
 
@@ -1115,6 +1804,8 @@ free(ndviData[d]);
 
 free(ndwiValid[d]);
 free(ndviValid[d]);
+
+free(kmeansLabels[d]);
 
 for (int b = 0; b < BAND_COUNT; b++)
 {
