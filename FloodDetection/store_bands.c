@@ -1750,6 +1750,506 @@ final_cleanup:
     return success;
 }
 
+
+/* ============================================================
+DISJOINT SET UNION (DSU)
+Path Compression + Union by Size
+8-Connectivity
+============================================================ */
+
+#define DSU_NODATA UINT32_MAX
+
+size_t findRoot(size_t *parent, size_t node)
+{
+if (parent[node] != node)
+parent[node] = findRoot(parent, parent[node]);
+
+return parent[node];
+}
+
+void unionSets(
+size_t *parent,
+size_t *componentSize,
+size_t a,
+size_t b)
+{
+size_t rootA = findRoot(parent, a);
+size_t rootB = findRoot(parent, b);
+
+if (rootA == rootB)
+return;
+
+if (componentSize[rootA] < componentSize[rootB])
+{
+size_t temp = rootA;
+rootA = rootB;
+rootB = temp;
+}
+
+parent[rootB] = rootA;
+componentSize[rootA] += componentSize[rootB];
+}
+
+int createDSURegions(
+const char *finalMapPath,
+const char *regionMapPath,
+const char *csvPath,
+const char *summaryPath)
+{
+GDALDatasetH input = NULL;
+GDALDatasetH output = NULL;
+
+unsigned char *map = NULL;
+size_t *parent = NULL;
+size_t *componentSize = NULL;
+
+uint32_t *regionMap = NULL;
+uint32_t *rootToRegion = NULL;
+
+size_t *regionCounts = NULL;
+
+FILE *csv = NULL;
+FILE *summary = NULL;
+
+int success = 0;
+
+input = GDALOpen(finalMapPath, GA_ReadOnly);
+
+if (input == NULL)
+{
+fprintf(stderr, "DSU ERROR: Cannot open final map.\n");
+goto cleanup;
+}
+
+int width = GDALGetRasterXSize(input);
+int height = GDALGetRasterYSize(input);
+
+if (width <= 0 || height <= 0 ||
+(size_t)width > SIZE_MAX / (size_t)height)
+{
+fprintf(stderr, "DSU ERROR: Invalid raster dimensions.\n");
+goto cleanup;
+}
+
+size_t totalPixels = (size_t)width * (size_t)height;
+
+if (totalPixels >= UINT32_MAX ||
+totalPixels > SIZE_MAX / sizeof(size_t) ||
+totalPixels > SIZE_MAX / sizeof(uint32_t))
+{
+fprintf(stderr, "DSU ERROR: Raster is too large.\n");
+goto cleanup;
+}
+
+double transform[6];
+
+if (!readTransform(input, transform))
+{
+fprintf(stderr, "DSU ERROR: Invalid geotransform.\n");
+goto cleanup;
+}
+
+GDALRasterBandH inputBand = GDALGetRasterBand(input, 1);
+
+if (inputBand == NULL)
+{
+fprintf(stderr, "DSU ERROR: Cannot access input band.\n");
+goto cleanup;
+}
+
+map = malloc(totalPixels);
+parent = malloc(totalPixels * sizeof(size_t));
+componentSize = calloc(totalPixels, sizeof(size_t));
+
+regionMap = malloc(totalPixels * sizeof(uint32_t));
+rootToRegion = calloc(totalPixels, sizeof(uint32_t));
+
+regionCounts = calloc(totalPixels, sizeof(size_t));
+
+if (!map || !parent || !componentSize ||
+!regionMap || !rootToRegion || !regionCounts)
+{
+fprintf(stderr, "DSU ERROR: Memory allocation failed.\n");
+goto cleanup;
+}
+
+if (GDALRasterIO(
+inputBand, GF_Read,
+0, 0, width, height,
+map, width, height,
+GDT_Byte, 0, 0) != CE_None)
+{
+fprintf(stderr, "DSU ERROR: Cannot read final map.\n");
+goto cleanup;
+}
+
+size_t candidatePixels = 0;
+size_t noDataPixels = 0;
+
+/*
+1 = Confirmed water candidate
+2 = Water candidate detected by one method
+
+BOTH values are treated as flood pixels.
+
+0 = Background
+255 = NoData
+*/
+
+for (size_t i = 0; i < totalPixels; i++)
+{
+if (map[i] == 1 || map[i] == 2)
+{
+parent[i] = i;
+componentSize[i] = 1;
+
+candidatePixels++;
+regionMap[i] = 0;
+}
+else if (map[i] == 0)
+{
+parent[i] = SIZE_MAX;
+regionMap[i] = 0;
+}
+else if (map[i] == 255)
+{
+parent[i] = SIZE_MAX;
+regionMap[i] = DSU_NODATA;
+noDataPixels++;
+}
+else
+{
+fprintf(stderr,
+"DSU ERROR: Unexpected pixel value %u.\n",
+(unsigned int)map[i]);
+
+goto cleanup;
+}
+}
+
+/*
+8-connectivity:
+Left, Upper-left, Up, Upper-right.
+*/
+
+for (int y = 0; y < height; y++)
+{
+for (int x = 0; x < width; x++)
+{
+size_t current = (size_t)y * width + x;
+
+if (map[current] != 1 && map[current] != 2)
+continue;
+
+if (x > 0 &&
+(map[current - 1] == 1 ||
+map[current - 1] == 2))
+{
+unionSets(parent, componentSize,
+current, current - 1);
+}
+
+if (y > 0 && x > 0)
+{
+size_t upperLeft = current - width - 1;
+
+if (map[upperLeft] == 1 || map[upperLeft] == 2)
+{
+unionSets(parent, componentSize,
+current, upperLeft);
+}
+}
+
+if (y > 0)
+{
+size_t upper = current - width;
+
+if (map[upper] == 1 || map[upper] == 2)
+{
+unionSets(parent, componentSize,
+current, upper);
+}
+}
+
+if (y > 0 && x < width - 1)
+{
+size_t upperRight = current - width + 1;
+
+if (map[upperRight] == 1 ||
+map[upperRight] == 2)
+{
+unionSets(parent, componentSize,
+current, upperRight);
+}
+}
+}
+}
+
+/*
+Assign region IDs in row-major order.
+*/
+
+uint32_t regionCount = 0;
+
+for (size_t i = 0; i < totalPixels; i++)
+{
+if (map[i] != 1 && map[i] != 2)
+continue;
+
+size_t root = findRoot(parent, i);
+
+if (rootToRegion[root] == 0)
+{
+if (regionCount == UINT32_MAX - 1)
+{
+fprintf(stderr,
+"DSU ERROR: Too many connected regions.\n");
+goto cleanup;
+}
+
+regionCount++;
+rootToRegion[root] = regionCount;
+}
+
+uint32_t id = rootToRegion[root];
+
+regionMap[i] = id;
+regionCounts[id]++;
+}
+
+GDALDriverH driver = GDALGetDriverByName("GTiff");
+
+if (driver == NULL)
+{
+fprintf(stderr, "DSU ERROR: GeoTIFF driver unavailable.\n");
+goto cleanup;
+}
+
+output = GDALCreate(
+driver,
+regionMapPath,
+width,
+height,
+1,
+GDT_UInt32,
+NULL
+);
+
+if (output == NULL)
+{
+fprintf(stderr, "DSU ERROR: Cannot create region map.\n");
+goto cleanup;
+}
+
+if (GDALSetGeoTransform(output, transform) != CE_None ||
+GDALSetProjection(
+output, GDALGetProjectionRef(input)) != CE_None)
+{
+fprintf(stderr, "DSU ERROR: Cannot preserve georeferencing.\n");
+goto cleanup;
+}
+
+GDALRasterBandH outputBand = GDALGetRasterBand(output, 1);
+
+if (outputBand == NULL)
+{
+fprintf(stderr, "DSU ERROR: Cannot access output band.\n");
+goto cleanup;
+}
+
+if (GDALSetRasterNoDataValue(
+outputBand, (double)DSU_NODATA) != CE_None)
+{
+fprintf(stderr, "DSU ERROR: Cannot set NoData value.\n");
+goto cleanup;
+}
+
+if (GDALRasterIO(
+outputBand, GF_Write,
+0, 0, width, height,
+regionMap, width, height,
+GDT_UInt32, 0, 0) != CE_None)
+{
+fprintf(stderr, "DSU ERROR: Cannot write region map.\n");
+goto cleanup;
+}
+
+double pixelArea = fabs(
+transform[1] * transform[5] -
+transform[2] * transform[4]
+);
+
+size_t largestRegion = 0;
+uint32_t largestRegionID = 0;
+
+/* CSV REPORT */
+
+csv = fopen(csvPath, "w");
+
+if (csv == NULL)
+{
+fprintf(stderr, "DSU ERROR: Cannot create CSV.\n");
+goto cleanup;
+}
+
+fprintf(csv,
+"Region ID,Pixel Count,Agreement Pixels,"
+"Area (Square Units)\n");
+
+for (uint32_t id = 1; id <= regionCount; id++)
+{
+double area = regionCounts[id] * pixelArea;
+
+fprintf(csv, "%u,%zu,%zu,%.4f\n",
+id,
+regionCounts[id],
+regionCounts[id],
+area);
+
+if (regionCounts[id] > largestRegion)
+{
+largestRegion = regionCounts[id];
+largestRegionID = id;
+}
+}
+
+if (fclose(csv) != 0)
+{
+csv = NULL;
+fprintf(stderr, "DSU ERROR: Cannot finish CSV.\n");
+goto cleanup;
+}
+
+csv = NULL;
+
+/* FORMATTED SUMMARY REPORT */
+
+summary = fopen(summaryPath, "w");
+
+if (summary == NULL)
+{
+fprintf(stderr, "DSU ERROR: Cannot create summary.\n");
+goto cleanup;
+}
+
+fprintf(summary,
+"============================================================\n");
+fprintf(summary,
+" FLOOD REGION ANALYSIS\n");
+fprintf(summary,
+"============================================================\n\n");
+
+fprintf(summary, "Algorithm Information\n");
+fprintf(summary,
+"------------------------------------------------------------\n");
+fprintf(summary, "Algorithm : Disjoint Set Union\n");
+fprintf(summary, "Connectivity : 8-Connected\n");
+fprintf(summary, "Path Compression : Enabled\n");
+fprintf(summary, "Union by Size : Enabled\n");
+fprintf(summary, "Image Dimensions : %d x %d\n\n",
+width, height);
+
+fprintf(summary, "Flood Detection Results\n");
+fprintf(summary,
+"------------------------------------------------------------\n");
+fprintf(summary, "Total Flood Regions : %u\n", regionCount);
+fprintf(summary, "Total Flood Pixels : %zu\n", candidatePixels);
+fprintf(summary, "Total NoData Pixels : %zu\n", noDataPixels);
+fprintf(summary, "Pixel Area : %.4f square units\n",
+pixelArea);
+fprintf(summary, "Total Flood Area : %.4f square units\n\n",
+candidatePixels * pixelArea);
+
+fprintf(summary, "Largest Connected Region\n");
+fprintf(summary,
+"------------------------------------------------------------\n");
+fprintf(summary, "Region ID : %u\n", largestRegionID);
+fprintf(summary, "Pixel Count : %zu\n\n", largestRegion);
+
+fprintf(summary, "Individual Region Statistics\n");
+fprintf(summary,
+"============================================================\n");
+
+fprintf(summary,
+"%-12s %-16s %-20s %-16s\n",
+"Region ID",
+"Pixel Count",
+"Agreement Pixels",
+"Area (Sq. Units)");
+
+fprintf(summary,
+"------------------------------------------------------------\n");
+
+for (uint32_t id = 1; id <= regionCount; id++)
+{
+fprintf(summary,
+"%-12u %-16zu %-20zu %-16.4f\n",
+id,
+regionCounts[id],
+regionCounts[id],
+regionCounts[id] * pixelArea);
+}
+
+fprintf(summary,
+"============================================================\n");
+
+if (fclose(summary) != 0)
+{
+summary = NULL;
+fprintf(stderr, "DSU ERROR: Cannot finish summary.\n");
+goto cleanup;
+}
+
+summary = NULL;
+
+printf("\nDSU Connected Region Analysis\n");
+printf("-----------------------------\n");
+printf("Connected Regions : %u\n", regionCount);
+printf("Agreement Pixels : %zu\n", candidatePixels);
+printf("Largest Region ID : %u\n", largestRegionID);
+printf("Largest Region Size : %zu pixels\n", largestRegion);
+printf("Total Flood Area : %.2f square units\n",
+candidatePixels * pixelArea);
+
+printf("\nIndividual Region Details:\n");
+printf("%-12s %-12s %-16s %-16s\n",
+"Region ID", "Pixel Count",
+"Agreement Pixels", "Area");
+
+for (uint32_t id = 1; id <= regionCount&&id<=2; id++)
+{
+printf("%-12u %-12zu %-16zu %-16.2f\n",
+id,
+regionCounts[id],
+regionCounts[id],
+regionCounts[id] * pixelArea);
+}
+
+success = 1;
+
+cleanup:
+
+if (csv != NULL)
+fclose(csv);
+
+if (summary != NULL)
+fclose(summary);
+
+if (output != NULL)
+GDALClose(output);
+
+if (input != NULL)
+GDALClose(input);
+
+free(map);
+free(parent);
+free(componentSize);
+free(regionMap);
+free(rootToRegion);
+free(regionCounts);
+
+return success;
+}
 /* MAIN FUNCTION */
 
 int main(void)
@@ -2271,6 +2771,18 @@ int main(void)
     }
 
     printf("\n====================================\n");
+    /* APPLY DSU TO IDENTIFY CONNECTED FLOOD REGIONS */
+
+
+    if (!createDSURegions(
+"outputs/final_flood_water_map.tif",
+"outputs/connected_flood_regions.tif",
+"outputs/flood_region_statistics.csv",
+"outputs/dsu_summary.txt"))
+{
+fprintf(stderr, "DSU processing failed.\n");
+return EXIT_FAILURE;
+}
     printf("PROCESSING COMPLETED SUCCESSFULLY!\n");
     printf("====================================\n");
 
