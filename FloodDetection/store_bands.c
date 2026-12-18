@@ -2202,27 +2202,28 @@ goto cleanup;
 
 summary = NULL;
 
-printf("\nDSU Connected Region Analysis\n");
-printf("-----------------------------\n");
-printf("Connected Regions : %u\n", regionCount);
-printf("Agreement Pixels : %zu\n", candidatePixels);
-printf("Largest Region ID : %u\n", largestRegionID);
-printf("Largest Region Size : %zu pixels\n", largestRegion);
-printf("Total Flood Area : %.2f square units\n",
-candidatePixels * pixelArea);
+/* CONCISE DSU TERMINAL SUMMARY */
+printf("\n==============================================\n");
+printf("DISJOINT SET UNION (DSU) SUMMARY\n");
+printf("==============================================\n");
+printf("DSU grouped connected flood-candidate pixels into regions using 8-connectivity.\n");
+printf("Path compression and union-by-size were used to make grouping efficient.\n");
+printf("Both confirmed (1) and uncertain (2) candidate pixels were included.\n");
+printf("Total connected flood regions : %u\n", regionCount);
+printf("Total flood-candidate pixels  : %zu\n", candidatePixels);
+printf("Total NoData pixels           : %zu\n", noDataPixels);
+printf("Total flood area              : %.4f square units\n", candidatePixels * pixelArea);
+printf("Region map saved              : %s\n", regionMapPath);
+printf("Region statistics saved       : %s\n", csvPath);
+printf("DSU summary saved             : %s\n", summaryPath);
 
-printf("\nIndividual Region Details:\n");
-printf("%-12s %-12s %-16s %-16s\n",
-"Region ID", "Pixel Count",
-"Agreement Pixels", "Area");
-
-for (uint32_t id = 1; id <= regionCount&&id<=2; id++)
+printf("\nDSU Sample Regions (first two region IDs):\n");
+printf("%-12s %-16s %-20s %-18s\n",
+       "Region ID", "Pixel Count", "Agreement Pixels", "Area (Sq. Units)");
+for (uint32_t id = 1; id <= regionCount && id <= 2; id++)
 {
-printf("%-12u %-12zu %-16zu %-16.2f\n",
-id,
-regionCounts[id],
-regionCounts[id],
-regionCounts[id] * pixelArea);
+    printf("%-12u %-16zu %-20zu %-18.4f\n",
+           id, regionCounts[id], regionCounts[id], regionCounts[id] * pixelArea);
 }
 
 success = 1;
@@ -2250,6 +2251,217 @@ free(regionCounts);
 
 return success;
 }
+/* PRIORITY QUEUE FOR FLOOD REGION PRIORITIZATION */
+
+typedef struct
+{
+    unsigned int regionID;
+    size_t pixelCount;
+    size_t agreementPixels;
+    double area;
+} RegionPriority;
+
+int higherPriority(RegionPriority a, RegionPriority b)
+{
+    if (a.pixelCount != b.pixelCount)
+        return a.pixelCount > b.pixelCount;
+
+    if (a.area != b.area)
+        return a.area > b.area;
+
+    return a.regionID < b.regionID;
+}
+
+void heapPush(RegionPriority heap[], size_t *heapSize, RegionPriority value)
+{
+    size_t i = (*heapSize)++;
+    heap[i] = value;
+
+    while (i > 0)
+    {
+        size_t parent = (i - 1) / 2;
+
+        if (!higherPriority(heap[i], heap[parent]))
+            break;
+
+        RegionPriority temp = heap[i];
+        heap[i] = heap[parent];
+        heap[parent] = temp;
+        i = parent;
+    }
+}
+
+RegionPriority heapPop(RegionPriority heap[], size_t *heapSize)
+{
+    RegionPriority result = heap[0];
+    heap[0] = heap[--(*heapSize)];
+
+    size_t i = 0;
+
+    while (1)
+    {
+        size_t left = 2 * i + 1;
+        size_t right = 2 * i + 2;
+        size_t best = i;
+
+        if (left < *heapSize && higherPriority(heap[left], heap[best]))
+            best = left;
+
+        if (right < *heapSize && higherPriority(heap[right], heap[best]))
+            best = right;
+
+        if (best == i)
+            break;
+
+        RegionPriority temp = heap[i];
+        heap[i] = heap[best];
+        heap[best] = temp;
+        i = best;
+    }
+
+    return result;
+}
+
+int createPriorityQueueReport(
+    const char *statisticsPath,
+    const char *priorityPath)
+{
+    FILE *input = fopen(statisticsPath, "r");
+    FILE *output = NULL;
+    RegionPriority *heap = NULL;
+    size_t heapSize = 0;
+    size_t capacity = 0;
+    char line[512];
+
+    if (input == NULL)
+    {
+        fprintf(stderr, "PRIORITY QUEUE ERROR: Cannot open region statistics.\n");
+        return 0;
+    }
+
+    /* Skip CSV header. */
+    if (fgets(line, sizeof(line), input) == NULL)
+    {
+        fclose(input);
+        fprintf(stderr, "PRIORITY QUEUE ERROR: Statistics file is empty.\n");
+        return 0;
+    }
+
+    while (fgets(line, sizeof(line), input) != NULL)
+    {
+        RegionPriority region;
+
+        if (sscanf(line, "%u,%zu,%zu,%lf",
+                   &region.regionID,
+                   &region.pixelCount,
+                   &region.agreementPixels,
+                   &region.area) != 4)
+        {
+            free(heap);
+            fclose(input);
+            fprintf(stderr, "PRIORITY QUEUE ERROR: Invalid CSV record.\n");
+            return 0;
+        }
+
+        if (heapSize == capacity)
+        {
+            size_t newCapacity = (capacity == 0) ? 16 : capacity * 2;
+            RegionPriority *newHeap = realloc(heap, newCapacity * sizeof(RegionPriority));
+
+            if (newHeap == NULL)
+            {
+                free(heap);
+                fclose(input);
+                fprintf(stderr, "PRIORITY QUEUE ERROR: Memory allocation failed.\n");
+                return 0;
+            }
+
+            heap = newHeap;
+            capacity = newCapacity;
+        }
+
+        heapPush(heap, &heapSize, region);
+    }
+
+    fclose(input);
+
+    output = fopen(priorityPath, "w");
+
+    if (output == NULL)
+    {
+        free(heap);
+        fprintf(stderr, "PRIORITY QUEUE ERROR: Cannot create priority report.\n");
+        return 0;
+    }
+
+    fprintf(output, "FLOOD REGION PRIORITY REPORT\n\n");
+    fprintf(output, "Priority is based on flooded pixel count and area (highest first).\n\n");
+    fprintf(output, "%-12s %-12s %-16s %-20s %-18s\n",
+            "Priority No.", "Region ID", "Pixel Count", "Agreement Pixels", "Area (Sq. Units)");
+    fprintf(output, "-----------------------------------------------------------------------------------\n");
+
+    RegionPriority largest = {0, 0, 0, 0.0};
+    RegionPriority samples[3];
+    size_t sampleCount = 0;
+    int hasLargest = 0;
+
+    size_t priorityNumber = 0;
+    while (heapSize > 0)
+    {
+        RegionPriority current = heapPop(heap, &heapSize);
+        priorityNumber++;
+
+        if (!hasLargest)
+        {
+            largest = current;
+            hasLargest = 1;
+        }
+
+        if (sampleCount < 3)
+            samples[sampleCount++] = current;
+
+        fprintf(output, "%-12zu %-12u %-16zu %-20zu %-18.2f\n",
+                priorityNumber,
+                current.regionID,
+                current.pixelCount,
+                current.agreementPixels,
+                current.area);
+    }
+
+    fclose(output);
+
+    printf("\nFlood Region Priority Analysis\n");
+
+    if (hasLargest)
+    {
+        printf("Largest Flooded Region : Region %u (%zu pixels, %.2f sq. units)\n",
+               largest.regionID, largest.pixelCount, largest.area);
+
+        printf("Top %zu Priority Regions (sample):\n", sampleCount);
+        printf("%-12s %-12s %-14s %-18s %-16s\n",
+               "Priority No.", "Region ID", "Pixel Count", "Agreement Pixels", "Area");
+
+        for (size_t i = 0; i < sampleCount; i++)
+        {
+            printf("%-12zu %-12u %-14zu %-18zu %-16.2f\n",
+                   i + 1,
+                   samples[i].regionID,
+                   samples[i].pixelCount,
+                   samples[i].agreementPixels,
+                   samples[i].area);
+        }
+    }
+    else
+    {
+        printf("No connected flooded regions found.\n");
+    }
+
+    printf("Priority report created: %s\n", priorityPath);
+
+    free(heap);
+    return 1;
+}
+
 /* MAIN FUNCTION */
 
 int main(void)
@@ -2783,6 +2995,14 @@ int main(void)
 fprintf(stderr, "DSU processing failed.\n");
 return EXIT_FAILURE;
 }
+
+    if (!createPriorityQueueReport(
+            "outputs/flood_region_statistics.csv",
+            "outputs/flood_region_priority.csv"))
+    {
+        fprintf(stderr, "Flood region prioritization failed.\n");
+        goto cleanup;
+    }
     printf("PROCESSING COMPLETED SUCCESSFULLY!\n");
     printf("====================================\n");
 
